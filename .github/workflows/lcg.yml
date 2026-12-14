@@ -28,6 +28,10 @@ jobs:
             cmake-args: -DPODIO_RUN_STRACE_TEST=ON
             label: ''
             preset: ci-build
+          - platform: dev3/x86_64-ubuntu2404-gcc13-opt
+            cmake-args: -DPODIO_RUN_STRACE_TEST=ON
+            label: ''
+            preset: ci-build
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/podio-build
