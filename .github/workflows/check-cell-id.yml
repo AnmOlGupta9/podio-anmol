@@ -52,7 +52,6 @@ jobs:
             writer = Writer("test.root")
             writer.write_frame(event, "events")
             writer.write_frame(meta, "metadata")
-            writer.finish()
             PY
 
             python3 -u - <<'PY'
