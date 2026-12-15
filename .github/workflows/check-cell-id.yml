@@ -1,0 +1,88 @@
+name: Check cell ID tutorial
+
+on:
+  push:
+    branches: [test-537-cell-id-encoding]
+    paths: [.github/workflows/check-cell-id.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - uses: cvmfs-contrib/github-action-cvmfs@d705955b32075b4b0178f3a0160b6fe527483cf8
+
+      - uses: aidasoft/run-lcg-view@1a2976ca736594a0e7b64871643869b331ebf4e1
+        with:
+          view-path: /cvmfs/sw.hsf.org/key4hep
+          container: el9
+          ccache-save: "false"
+          run: |
+            python3 -u - <<'PY'
+            import edm4hep
+            from podio.reading import get_reader
+            import ROOT
+
+            print("ROOT", ROOT.__version__, "EDM4hep", edm4hep.__version__)
+
+            collection_name = "ArcCollection"
+            key = str(ROOT.podio.collMetadataParamName(
+                collection_name, edm4hep.labels.CellIDEncoding
+            ))
+
+            print("Key from PODIO:", key)
+            assert key == "ArcCollection__CellIDEncoding"
+
+            from podio import Frame
+            from podio.root_io import Writer
+
+            event = Frame()
+            hits = edm4hep.SimCalorimeterHitCollection()
+            hits.create()
+            event.put(hits, collection_name)
+
+            expected = "system:8,layer:8,cell:16"
+            meta = Frame()
+            meta.put_parameter("ArcCollection__CellIDEncoding", expected)
+
+            writer = Writer("test.root")
+            writer.write_frame(event, "events")
+            writer.write_frame(meta, "metadata")
+            writer.finish()
+            PY
+
+            python3 -u - <<'PY'
+            import edm4hep
+            from podio.reading import get_reader
+            import ROOT
+
+            reader = get_reader("test.root")
+            metadata = reader.get("metadata")[0]
+            collection_name = "ArcCollection"
+
+            key = ROOT.podio.collMetadataParamName(
+                collection_name, edm4hep.labels.CellIDEncoding
+            )
+
+            encoding = metadata.get_parameter(str(key))
+            print(encoding)
+
+            assert str(encoding) == "system:8,layer:8,cell:16"
+
+            missing = ROOT.podio.collMetadataParamName(
+                "NoSuchCollection", edm4hep.labels.CellIDEncoding
+            )
+
+            try:
+                metadata.get_parameter(str(missing))
+            except KeyError:
+                print("PASS: unknown collection raises KeyError")
+            else:
+                raise AssertionError("Expected KeyError")
+
+            print("PASS: retrieved the expected encoding from test.root")
+            PY
