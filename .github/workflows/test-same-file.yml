@@ -1,0 +1,114 @@
+name: Investigate same-file conversion
+
+on:
+  push:
+    branches: [test-ttree-rntuple-same-file]
+    paths:
+      - .github/workflows/test-same-file.yml
+      - tools/podio-ttree-to-rntuple
+
+permissions:
+  contents: read
+
+jobs:
+  investigate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - uses: cvmfs-contrib/github-action-cvmfs@d705955b32075b4b0178f3a0160b6fe527483cf8
+
+      - uses: aidasoft/run-lcg-view@1a2976ca736594a0e7b64871643869b331ebf4e1
+        with:
+          view-path: /cvmfs/sw.hsf.org/key4hep
+          container: el9
+          ccache-save: "false"
+          run: |
+            set -e
+            python3 -u - <<'PY'
+            import hashlib
+            import shutil
+            import subprocess
+            import sys
+            import tempfile
+            from pathlib import Path
+
+            import ROOT
+            import edm4hep
+
+            print("ROOT version:", ROOT.__version__)
+            print("EDM4hep version:", edm4hep.__version__)
+
+            tool = Path("tools/podio-ttree-to-rntuple").resolve()
+            assert tool.is_file()
+
+            def checksum(path):
+                return hashlib.sha256(path.read_bytes()).hexdigest()
+
+            with tempfile.TemporaryDirectory() as directory:
+                folder = Path(directory)
+                tree = folder / "original.root"
+                ntuple = folder / "converted.root"
+                restored = folder / "restored.root"
+
+                subprocess.run([
+                    sys.executable, "-c", """
+            import sys
+            import edm4hep
+            from podio import Frame
+            from podio.root_io import Writer
+
+            event = Frame()
+            hits = edm4hep.SimCalorimeterHitCollection()
+            hits.create()
+            event.put(hits, "TestHits")
+
+            writer = Writer(sys.argv[1])
+            writer.write_frame(event, "events")
+            del writer
+            """, str(tree)], check=True)
+
+                print("Created disposable ROOT file")
+
+                subprocess.run(
+                    [sys.executable, str(tool), str(tree), str(ntuple)],
+                    check=True,
+                )
+                print("Normal TTree to RNTuple conversion passed")
+
+                subprocess.run(
+                    [sys.executable, str(tool), "-r", str(ntuple), str(restored)],
+                    check=True,
+                )
+                print("Normal reverse conversion passed")
+
+                for source, flags, direction in [
+                    (tree, [], "TTree to RNTuple"),
+                    (ntuple, ["-r"], "RNTuple to TTree"),
+                ]:
+                    test = folder / "disposable.root"
+                    shutil.copyfile(source, test)
+
+                    before = checksum(test)
+                    size_before = test.stat().st_size
+
+                    result = subprocess.run(
+                        [sys.executable, str(tool), *flags, str(test), str(test)],
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                    )
+
+                    after = checksum(test) if test.exists() else None
+
+                    print("\nDirection:", direction)
+                    print("Exit code:", result.returncode)
+                    print("Original size:", size_before)
+                    print("Final size:", test.stat().st_size if test.exists() else 0)
+                    print("SHA256 before:", before)
+                    print("SHA256 after:", after)
+                    print("Input modified:", before != after)
+                    print("stderr:", result.stderr[-1500:])
+            PY
