@@ -1,0 +1,89 @@
+name: Diagnose Ubuntu 26.04 formatting
+
+on:
+  push:
+    branches: [test-key4hep-ubuntu2604]
+    paths: [.github/workflows/diagnose-ubuntu2604.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  check-formatter:
+    if: github.repository == 'AnmOlGupta9/podio-anmol'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - uses: cvmfs-contrib/github-action-cvmfs@d705955b32075b4b0178f3a0160b6fe527483cf8
+
+      - uses: aidasoft/run-lcg-view@1a2976ca736594a0e7b64871643869b331ebf4e1
+        with:
+          view-path: /cvmfs/sw-nightlies.hsf.org/key4hep
+          container: ubuntu2604
+          ccache-save: "false"
+          run: |
+            set -e
+            k4_local_repo
+            grep '^PRETTY_NAME=' /etc/os-release
+            root-config --version
+            command -v clang-format
+            export SHORT_PATH
+            SHORT_PATH=$(.github/actions/podio-build/test-ld-library-path.sh)
+            test -n "$SHORT_PATH"
+            python3 -u - <<'PY'
+            import os
+            import shutil
+            import subprocess
+            from pathlib import Path
+
+            formatter = shutil.which("clang-format")
+            print("Resolved formatter:", Path(formatter).resolve())
+            source = Path("tests").resolve()
+            build = Path("build/tests/dumpmodel").resolve()
+            build.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(".clang-format", build / ".clang-format")
+
+            def probe(args, cwd, env, stdin=""):
+                print("+", " ".join(args))
+                try:
+                    result = subprocess.run(
+                        args, cwd=cwd, env=env, input=stdin, text=True,
+                        capture_output=True, timeout=45,
+                    )
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    print("Probe failed:", exc)
+                    return False
+                print("exit =", result.returncode)
+                if result.stderr:
+                    print("stderr:", result.stderr[:1500])
+                if "--help" not in args or result.returncode:
+                    print("stdout:", result.stdout[:300])
+                return result.returncode == 0
+
+            ok = True
+            for name, env in [
+                ("normal", dict(os.environ)),
+                ("restricted", dict(os.environ, LD_LIBRARY_PATH=os.environ["SHORT_PATH"])),
+            ]:
+                print("===", name, "===")
+                ok &= probe([formatter, "--version"], source, env)
+                if shutil.which("ldd"):
+                    libs = subprocess.run(["ldd", formatter], env=env, capture_output=True,
+                                          text=True, timeout=45)
+                    for line in (libs.stdout + libs.stderr).splitlines():
+                        if "not found" in line or "libLLVM" in line or "libclang" in line:
+                            print(line)
+                for cwd in [source, build]:
+                    print("Directory:", cwd)
+                    args = [formatter, "-style=file", "-fallback-style=llvm"]
+                    ok &= probe(args + ["--help"], cwd, env)
+                    ok &= probe([formatter, "-style=file"], cwd, env, "\n")
+                    ok &= probe(args, cwd, env, "int f(){return 1;}\n")
+            if not ok:
+                raise SystemExit("One or more probes failed. See the individual errors above.")
+            print("All formatter probes passed in both environments.")
+            PY
