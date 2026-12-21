@@ -64,7 +64,7 @@ jobs:
                     print("stdout:", result.stdout[:300])
                 return result.returncode == 0
 
-                      helper = Path(".github/actions/podio-build/test-ld-library-path.sh").read_text()
+            helper = Path(".github/actions/podio-build/test-ld-library-path.sh").read_text()
             python_arg = '"$(command -v python3)"'
             if helper.count(python_arg) != 1:
                 raise SystemExit("Unexpected library-path helper. Check the ldd command.")
