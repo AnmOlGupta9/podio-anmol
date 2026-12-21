@@ -64,26 +64,46 @@ jobs:
                     print("stdout:", result.stdout[:300])
                 return result.returncode == 0
 
-            ok = True
-            for name, env in [
-                ("normal", dict(os.environ)),
-                ("restricted", dict(os.environ, LD_LIBRARY_PATH=os.environ["SHORT_PATH"])),
+                      helper = Path(".github/actions/podio-build/test-ld-library-path.sh").read_text()
+            python_arg = '"$(command -v python3)"'
+            if helper.count(python_arg) != 1:
+                raise SystemExit("Unexpected library-path helper. Check the ldd command.")
+
+            candidate = helper.replace(python_arg, python_arg + ' "$(command -v clang-format)"')
+            fixed_path = subprocess.check_output(["bash"], input=candidate, text=True).strip()
+            if not fixed_path:
+                raise SystemExit("The candidate library path is empty.")
+
+            results = {}
+            for name, path in [
+                ("normal", None),
+                ("original", os.environ["SHORT_PATH"]),
+                ("candidate", fixed_path),
             ]:
                 print("===", name, "===")
-                ok &= probe([formatter, "--version"], source, env)
-                if shutil.which("ldd"):
-                    libs = subprocess.run(["ldd", formatter], env=env, capture_output=True,
-                                          text=True, timeout=45)
-                    for line in (libs.stdout + libs.stderr).splitlines():
-                        if "not found" in line or "libLLVM" in line or "libclang" in line:
-                            print(line)
+                env = os.environ.copy()
+                if path is not None:
+                    env["LD_LIBRARY_PATH"] = path
+
+                libs = subprocess.run(["ldd", formatter], env=env, capture_output=True,
+                                      text=True, timeout=45)
+                for line in (libs.stdout + libs.stderr).splitlines():
+                    if "libxml2" in line or "not found" in line:
+                        print(line)
+
+                checks = [probe([formatter, "--version"], source, env)]
+                args = [formatter, "-style=file", "-fallback-style=llvm"]
                 for cwd in [source, build]:
                     print("Directory:", cwd)
-                    args = [formatter, "-style=file", "-fallback-style=llvm"]
-                    ok &= probe(args + ["--help"], cwd, env)
-                    ok &= probe([formatter, "-style=file"], cwd, env, "\n")
-                    ok &= probe(args, cwd, env, "int f(){return 1;}\n")
-            if not ok:
-                raise SystemExit("One or more probes failed. See the individual errors above.")
-            print("All formatter probes passed in both environments.")
+                    checks.append(probe(args + ["--help"], cwd, env))
+                    checks.append(probe([formatter, "-style=file"], cwd, env, "\n"))
+                    checks.append(probe(args, cwd, env, "int f(){return 1;}\n"))
+                results[name] = sum(checks)
+                print(f"{name}: {sum(checks)}/{len(checks)} passed")
+
+            print("Summary:", results)
+            if results["normal"] != 7 or results["candidate"] != 7:
+                raise SystemExit("Normal or candidate probes failed.")
+            if results["original"] == 7:
+                print("The original failure did not reproduce.")
             PY
