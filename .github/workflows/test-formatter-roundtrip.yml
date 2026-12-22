@@ -1,0 +1,79 @@
+name: Test PODIO formatter dependencies on Ubuntu 26.04
+
+on:
+  push:
+    branches: [test-key4hep-ubuntu2604]
+    paths: [.github/workflows/test-formatter-roundtrip.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  roundtrip:
+    if: github.repository == 'AnmOlGupta9/podio-anmol'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 43f29865b95d580f6a56f13790593fec9d590d5d
+          fetch-depth: 3
+          persist-credentials: false
+
+      - name: Verify the fix and save the original helper for comparison
+        run: |
+          git rev-parse HEAD
+          base=182d258409e67c4470b73f82b0bbbfea3aa48110
+          git diff --check "$base" HEAD
+          git show "$base:.github/actions/podio-build/test-ld-library-path.sh" > original-path.sh
+          bash -n .github/actions/podio-build/test-ld-library-path.sh
+
+      - name: Run the ROOT, RNTuple and SIO round-trip tests
+        uses: ./.github/actions/podio-build
+        with:
+          view-path: /cvmfs/sw-nightlies.hsf.org/key4hep
+          container: ubuntu2604
+          ccache-key: podio-formatter-ubuntu2604
+          setup: |
+            k4_local_repo
+            grep '^PRETTY_NAME=' /etc/os-release
+            root-config --version
+            echo 'Original library path'
+            original=$(bash original-path.sh)
+            if LD_LIBRARY_PATH="$original" clang-format --version; then
+              echo 'Original failure did not reproduce on this nightly.'
+            else
+              echo "Original formatter exited with $?"
+            fi
+            echo 'Fixed library path'
+            fixed=$(.github/actions/podio-build/test-ld-library-path.sh)
+            test -n "$fixed"
+            LD_LIBRARY_PATH="$fixed" clang-format --version
+            printf 'int f(){return 1;}\n' | LD_LIBRARY_PATH="$fixed" clang-format -style=file -fallback-style=llvm
+          cmake-args: -DCMAKE_CXX_STANDARD=23
+          ctest-args: >-
+            --no-tests=error --output-on-failure
+            --output-junit "$PWD/roundtrip.xml"
+            -R '^datamodel_def_store_roundtrip_(root|rntuple|sio)(_extension)?$'
+          install: "false"
+
+      - name: Verify all six round-trip tests passed
+        shell: python
+        run: |
+          import xml.etree.ElementTree as ET
+
+          expected = {
+              f"datamodel_def_store_roundtrip_{backend}{suffix}"
+              for backend in ("root", "rntuple", "sio")
+              for suffix in ("", "_extension")
+          }
+          cases = ET.parse("roundtrip.xml").findall(".//testcase")
+          passed = {
+              case.get("name") for case in cases
+              if case.get("status") in ("run", "passed")
+              and not any(case.find(tag) is not None for tag in ("failure", "error", "skipped"))
+          }
+          missing = expected - passed
+          if missing:
+              raise SystemExit(f"Missing or unsuccessful tests: {sorted(missing)}")
+          print("All six round-trip tests passed.")
