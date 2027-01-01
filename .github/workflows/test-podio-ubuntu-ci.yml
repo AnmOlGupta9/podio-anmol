@@ -10,20 +10,28 @@ permissions:
   contents: read
 
 jobs:
-  key4hep:
-    name: Key4hep Ubuntu 26.04 (1088 with 1126)
+  compare:
+    name: Float parameters on ${{ matrix.target }}
     if: github.repository == 'AnmOlGupta9/podio-anmol'
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: key4hep-ubuntu2604
+            revision: 58513ea915be248ccc180f333697a5049a161f15
+          - target: lcg-dev4-ubuntu2404
+            revision: 182d258409e67c4470b73f82b0bbbfea3aa48110
     steps:
-      - name: Check out the C++23 PR at its tested revision
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: AIDASoft/podio
-          ref: 58513ea915be248ccc180f333697a5049a161f15
+          ref: ${{ matrix.revision }}
           persist-credentials: false
 
-      - name: Get the proposed helper from PR 1126
+      - name: Get the tested helper from PR 1126
+        if: matrix.target == 'key4hep-ubuntu2604'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: AnmOlGupta9/podio-anmol
@@ -33,110 +41,160 @@ jobs:
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
-      - name: Save the original and replace just the helper
+      - name: Apply helper to Key4hep checkout only
+        if: matrix.target == 'key4hep-ubuntu2604'
         run: |
           helper=.github/actions/podio-build/test-ld-library-path.sh
-          cp "$helper" original-path.sh
           cp "helper-1126/$helper" "$helper"
           test -x "$helper"
-          git diff --check
-          git diff -- "$helper"
 
-      - name: Compare the formatter on the same image and run the full suite
+      - name: Instrument the float list call and add comparison tests on the runner
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from textwrap import dedent, indent
+
+          # Run on the two pinned checkouts only. Keep default double lists unchanged.
+          path = Path("python/podio/frame.py")
+          src = path.read_text()
+          call = "            self._frame.putParameter[par_type](key, value)"
+          if src.count(call) != 1:
+              raise SystemExit("Unexpected Frame.put_parameter implementation")
+          body = '''
+          if par_type != "std::vector<float>":
+              self._frame.putParameter[par_type](key, value)
+          else:
+              import faulthandler
+              import os
+              import time
+
+              mode = os.environ.get("PODIO_FLOAT_PROBE", "typed")
+              start = time.monotonic()
+
+              def mark(phase):
+                  print(f"FLOAT {mode} {key} {phase} t={time.monotonic() - start:.3f}s", flush=True)
+
+              mark("start")
+              faulthandler.dump_traceback_later(90, repeat=True)
+              try:
+                  if mode == "typed":
+                      mark("construct")
+                      value = cppyy.gbl.std.vector["float"](value)
+                  elif mode in ("push", "deduced"):
+                      mark("push_back")
+                      v = cppyy.gbl.std.vector["float"]()
+                      for item in value:
+                          v.push_back(item)
+                      value = v
+                  elif mode != "original":
+                      raise ValueError(mode)
+                  mark("lookup")
+                  if mode == "deduced":
+                      put = self._frame.putParameter
+                  else:
+                      put = self._frame.putParameter[par_type]
+                  mark("call")
+                  put(key, value)
+                  mark("returned")
+              finally:
+                  faulthandler.cancel_dump_traceback_later()
+          '''
+          path.write_text(src.replace(call, indent(dedent(body).strip(), " " * 12)))
+          compile(path.read_text(), str(path), "exec")
+
+          # Each comparison gets a fresh Python process and the same input data.
+          probe = Path("tests/ci_float_probe.py")
+          probe.write_text('''import faulthandler
+          import math
+          import os
+          import sys
+
+          os.environ["PODIO_FLOAT_PROBE"] = sys.argv[1]
+          faulthandler.dump_traceback_later(90, repeat=True)
+          from write_frame import create_frame
+
+          event = create_frame()
+          for key, kind, expected in [
+              ("more_real_floats", "float", [1.23, 4.56, 7.89]),
+              ("some_floats", "double", [1.23, 7.89, 3.14]),
+          ]:
+              info = event.get_param_info(key)
+              values = event.get_parameter(key)
+              if info != {kind: len(expected)} or len(values) != len(expected) or not all(
+                  math.isclose(a, b, rel_tol=1e-6) for a, b in zip(values, expected)
+              ):
+                  raise RuntimeError((key, info, values))
+              print("VERIFIED", key, info, values, flush=True)
+          ''')
+          compile(probe.read_text(), str(probe), "exec")
+          with Path("tests/root_io/CMakeLists.txt").open("a") as cmake:
+              cmake.write('''
+          foreach(mode IN ITEMS original typed push deduced)
+            add_test(NAME ci_float_${mode}
+              COMMAND python3 -u ${PROJECT_SOURCE_DIR}/tests/ci_float_probe.py ${mode})
+            PODIO_SET_TEST_ENV(ci_float_${mode} PYTHON)
+          endforeach()
+          ''')
+          PY
+          git diff --check
+          git diff -- python/podio/frame.py tests/root_io/CMakeLists.txt
+          cat tests/ci_float_probe.py
+
+      - name: Test Key4hep on Ubuntu 26.04
+        if: matrix.target == 'key4hep-ubuntu2604'
         uses: ./.github/actions/podio-build
         with:
           view-path: /cvmfs/sw-nightlies.hsf.org/key4hep
           container: ubuntu2604
           ccache-key: podio-ubuntu2604-1088-with-1126
-          setup: |
-            set -e
-            k4_local_repo
-            grep '^PRETTY_NAME=' /etc/os-release
-            root-config --version
-            command -v clang-format
-            original=$(bash original-path.sh)
-            candidate=$(.github/actions/podio-build/test-ld-library-path.sh)
-            test -n "$original"
-            test -n "$candidate"
-            echo "Original formatter probe"
-            if LD_LIBRARY_PATH="$original" clang-format -style=file -fallback-style=llvm --help >/dev/null; then
-              echo "The original probe passed on this nightly."
-            else
-              echo "Original probe exited with $?. Check stderr above."
-            fi
-            echo "Formatter probe with PR 1126"
-            LD_LIBRARY_PATH="$candidate" clang-format -style=file -fallback-style=llvm --help >/dev/null
-            LD_LIBRARY_PATH="$candidate" clang-format --version
-            printf 'int f(){return 1;}\n' | LD_LIBRARY_PATH="$candidate" clang-format -style=file
-          ctest-args: --no-tests=error --output-junit "$PWD/key4hep-tests.xml"
+          setup: k4_local_repo
+          install: "false"
+          ctest-args: >-
+            --no-tests=error --output-on-failure --output-junit "$PWD/float-tests.xml"
+            -R '^(ci_float_.*|(write|read)_python_frame_(root|rntuple|sio|arrow)|pyunittest)$'
 
-      - name: Require all six formatter-sensitive round trips
-        if: always()
-        run: |
-          python3 - <<'PY'
-          import xml.etree.ElementTree as ET
-          cases = {c.attrib["name"]: c for c in ET.parse("key4hep-tests.xml").iter("testcase")}
-          expected = [f"datamodel_def_store_roundtrip_{backend}{suffix}"
-                      for backend in ("root", "rntuple", "sio") for suffix in ("", "_extension")]
-          for name in expected:
-              case = cases.get(name)
-              if case is None or case.get("status") not in ("run", "passed") or any(
-                  case.find(tag) is not None for tag in ("skipped", "failure", "error")
-              ):
-                  raise SystemExit(f"Missing, skipped or failed test: {name}")
-              print(f"Passed: {name}")
-          print(f"All six passed. Total cases reported by CTest: {len(cases)}")
-          PY
-
-  lcg:
-    name: LCG dev4 Ubuntu 24.04 (trace slow Python writers)
-    if: github.repository == 'AnmOlGupta9/podio-anmol'
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: AIDASoft/podio
-          ref: 182d258409e67c4470b73f82b0bbbfea3aa48110
-          persist-credentials: false
-
-      - name: Add timed Python stack dumps on the runner only
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          path = Path("tests/write_frame.py")
-          source = path.read_text()
-          marker = "import importlib\n"
-          if source.count(marker) != 1:
-              raise SystemExit("Unexpected write_frame.py")
-          diagnostic = (
-              "if __name__ == '__main__':\n"
-              "    import faulthandler, sys\n"
-              "    print('Tracing', sys.argv, file=sys.stderr, flush=True)\n"
-              "    faulthandler.dump_traceback_later(90, repeat=True)\n"
-          )
-          path.write_text(source.replace(marker, marker + diagnostic))
-          PY
-          git diff -- tests/write_frame.py
-
-      - name: Run the full LCG suite with the original 600-second test limit
+      - name: Test LCG dev4 on Ubuntu 24.04
+        if: matrix.target == 'lcg-dev4-ubuntu2404'
         uses: ./.github/actions/podio-build
         with:
           release-platform: dev4/x86_64-ubuntu2404-gcc13-opt
           ccache-key: podio-lcg-dev4-ubuntu2404-trace
           julia: true
           cmake-args: -DUSE_EXTERNAL_CATCH2=OFF
-          ctest-args: --no-tests=error --output-on-failure --output-junit "$PWD/lcg-tests.xml"
+          install: "false"
+          ctest-args: >-
+            --no-tests=error --output-on-failure --output-junit "$PWD/float-tests.xml"
+            -R '^(ci_float_.*|(write|read)_python_frame_(root|rntuple|sio|arrow)|pyunittest)$'
 
-      - name: Show Python timings and stack dumps even for slow passes
+      - name: Report comparison timings, stored types and readback results
         if: always()
         run: |
           python3 - <<'PY'
+          from pathlib import Path
           import xml.etree.ElementTree as ET
-          for c in ET.parse("lcg-tests.xml").iter("testcase"):
-              name = c.get("name", "")
-              if name.startswith(("write_python_frame_", "read_python_frame_")) or name == "pyunittest":
-                  print(name, c.get("status"), c.get("time"), "seconds")
-                  if name.startswith("write_python_frame_"):
-                      print(c.findtext("system-out", "")[-12000:])
+
+          report = Path("float-tests.xml")
+          if not report.is_file():
+              raise SystemExit("CTest report unavailable. Check the build step.")
+          cases = {c.get("name"): c for c in ET.parse(report).iter("testcase")}
+          expected = [f"ci_float_{m}" for m in ("original", "typed", "push", "deduced")]
+          expected += [f"{rw}_python_frame_{io}" for io in ("root", "rntuple", "arrow", "sio")
+                       for rw in ("write", "read")]
+          expected.append("pyunittest")
+          failed = []
+          for test in expected:
+              case = cases.get(test)
+              if case is None:
+                  failed.append(test + " (missing)")
+                  continue
+              print(test, case.get("status"), case.get("time"), "seconds")
+              if case.get("status") not in ("run", "passed") or any(
+                  case.find(tag) is not None for tag in ("skipped", "failure", "error")
+              ):
+                  failed.append(test)
+              for line in case.findtext("system-out", "").splitlines():
+                  if "FLOAT " in line or "VERIFIED " in line or "frame.py" in line or "Error:" in line:
+                      print("  ", line[:400])
+          if failed:
+              raise SystemExit("Review these results: " + ", ".join(failed))
           PY
