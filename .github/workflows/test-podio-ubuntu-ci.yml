@@ -1,0 +1,142 @@
+name: Investigate PODIO Ubuntu CI
+
+# Temporary, fork-only experiment. No pull_request trigger.
+on:
+  push:
+    branches: [test-podio-ubuntu-ci]
+    paths: [.github/workflows/test-podio-ubuntu-ci.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  key4hep:
+    name: Key4hep Ubuntu 26.04 (1088 with 1126)
+    if: github.repository == 'AnmOlGupta9/podio-anmol'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check out the C++23 PR at its tested revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: AIDASoft/podio
+          ref: 58513ea915be248ccc180f333697a5049a161f15
+          persist-credentials: false
+
+      - name: Get the proposed helper from PR 1126
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: AnmOlGupta9/podio-anmol
+          ref: 43f29865b95d580f6a56f13790593fec9d590d5d
+          path: helper-1126
+          sparse-checkout: .github/actions/podio-build/test-ld-library-path.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Save the original and replace just the helper
+        run: |
+          helper=.github/actions/podio-build/test-ld-library-path.sh
+          cp "$helper" original-path.sh
+          cp "helper-1126/$helper" "$helper"
+          test -x "$helper"
+          git diff --check
+          git diff -- "$helper"
+
+      - name: Compare the formatter on the same image and run the full suite
+        uses: ./.github/actions/podio-build
+        with:
+          view-path: /cvmfs/sw-nightlies.hsf.org/key4hep
+          container: ubuntu2604
+          ccache-key: podio-ubuntu2604-1088-with-1126
+          setup: |
+            set -e
+            k4_local_repo
+            grep '^PRETTY_NAME=' /etc/os-release
+            root-config --version
+            command -v clang-format
+            original=$(bash original-path.sh)
+            candidate=$(.github/actions/podio-build/test-ld-library-path.sh)
+            test -n "$original"
+            test -n "$candidate"
+            echo "Original formatter probe"
+            if LD_LIBRARY_PATH="$original" clang-format -style=file -fallback-style=llvm --help >/dev/null; then
+              echo "The original probe passed on this nightly."
+            else
+              echo "Original probe exited with $?. Check stderr above."
+            fi
+            echo "Formatter probe with PR 1126"
+            LD_LIBRARY_PATH="$candidate" clang-format -style=file -fallback-style=llvm --help >/dev/null
+            LD_LIBRARY_PATH="$candidate" clang-format --version
+            printf 'int f(){return 1;}\n' | LD_LIBRARY_PATH="$candidate" clang-format -style=file
+          ctest-args: --no-tests=error --output-junit "$PWD/key4hep-tests.xml"
+
+      - name: Require all six formatter-sensitive round trips
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          cases = {c.attrib["name"]: c for c in ET.parse("key4hep-tests.xml").iter("testcase")}
+          expected = [f"datamodel_def_store_roundtrip_{backend}{suffix}"
+                      for backend in ("root", "rntuple", "sio") for suffix in ("", "_extension")]
+          for name in expected:
+              case = cases.get(name)
+              if case is None or case.get("status") not in ("run", "passed") or any(
+                  case.find(tag) is not None for tag in ("skipped", "failure", "error")
+              ):
+                  raise SystemExit(f"Missing, skipped or failed test: {name}")
+              print(f"Passed: {name}")
+          print(f"All six passed. Total cases reported by CTest: {len(cases)}")
+          PY
+
+  lcg:
+    name: LCG dev4 Ubuntu 24.04 (trace slow Python writers)
+    if: github.repository == 'AnmOlGupta9/podio-anmol'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: AIDASoft/podio
+          ref: 182d258409e67c4470b73f82b0bbbfea3aa48110
+          persist-credentials: false
+
+      - name: Add timed Python stack dumps on the runner only
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("tests/write_frame.py")
+          source = path.read_text()
+          marker = "import importlib\n"
+          if source.count(marker) != 1:
+              raise SystemExit("Unexpected write_frame.py")
+          diagnostic = (
+              "if __name__ == '__main__':\n"
+              "    import faulthandler, sys\n"
+              "    print('Tracing', sys.argv, file=sys.stderr, flush=True)\n"
+              "    faulthandler.dump_traceback_later(90, repeat=True)\n"
+          )
+          path.write_text(source.replace(marker, marker + diagnostic))
+          PY
+          git diff -- tests/write_frame.py
+
+      - name: Run the full LCG suite with the original 600-second test limit
+        uses: ./.github/actions/podio-build
+        with:
+          release-platform: dev4/x86_64-ubuntu2404-gcc13-opt
+          ccache-key: podio-lcg-dev4-ubuntu2404-trace
+          julia: true
+          cmake-args: -DUSE_EXTERNAL_CATCH2=OFF
+          ctest-args: --no-tests=error --output-on-failure --output-junit "$PWD/lcg-tests.xml"
+
+      - name: Show Python timings and stack dumps even for slow passes
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          for c in ET.parse("lcg-tests.xml").iter("testcase"):
+              name = c.get("name", "")
+              if name.startswith(("write_python_frame_", "read_python_frame_")) or name == "pyunittest":
+                  print(name, c.get("status"), c.get("time"), "seconds")
+                  if name.startswith("write_python_frame_"):
+                      print(c.findtext("system-out", "")[-12000:])
+          PY
