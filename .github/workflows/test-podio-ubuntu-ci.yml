@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   compare:
-    name: Float parameters on ${{ matrix.target }}
+    name: Full suite with explicit float vectors on ${{ matrix.target }}
     if: github.repository == 'AnmOlGupta9/podio-anmol'
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -48,99 +48,52 @@ jobs:
           cp "helper-1126/$helper" "$helper"
           test -x "$helper"
 
-      - name: Instrument the float list call and add comparison tests on the runner
+      - name: Apply minimal float-vector patch and enable unit test traces
         run: |
           python3 - <<'PY'
           from pathlib import Path
-          from textwrap import dedent, indent
 
-          # Run on the two pinned checkouts only. Keep default double lists unchanged.
-          path = Path("python/podio/frame.py")
-          src = path.read_text()
+          def change(name, old, new):
+              path = Path(name)
+              text = path.read_text()
+              if text.count(old) != 1:
+                  raise SystemExit(f"Unexpected source in {path}")
+              path.write_text(text.replace(old, new))
+
+          # The two proposed source edits, applied only in this runner's working tree.
           call = "            self._frame.putParameter[par_type](key, value)"
-          if src.count(call) != 1:
-              raise SystemExit("Unexpected Frame.put_parameter implementation")
-          body = '''
-          if par_type != "std::vector<float>":
-              self._frame.putParameter[par_type](key, value)
-          else:
-              import faulthandler
-              import os
-              import time
+          change("python/podio/frame.py", call, '''            # Implicit conversion to std::vector<float> can be very slow in cppyy.
+                      if par_type == "std::vector<float>":
+                          value = cppyy.gbl.std.vector["float"](value)
+          ''' + call)
+          change("python/podio/test_Frame.py",
+                 '''        self.assertEqual(len(f_vec), 3)
+                  self.assertEqual(vec, [1.23, 4.56, 7.89])''',
+                 '''        self.assertEqual(frame.get_param_info("real_float_vec"), {"float": 3})
+                  self.assertEqual(len(f_vec), 3)
+                  for actual, expected in zip(f_vec, vec):
+                      self.assertAlmostEqual(actual, expected, places=5)''')
 
-              mode = os.environ.get("PODIO_FLOAT_PROBE", "typed")
-              start = time.monotonic()
-
-              def mark(phase):
-                  print(f"FLOAT {mode} {key} {phase} t={time.monotonic() - start:.3f}s", flush=True)
-
-              mark("start")
-              faulthandler.dump_traceback_later(90, repeat=True)
-              try:
-                  if mode == "typed":
-                      mark("construct")
-                      value = cppyy.gbl.std.vector["float"](value)
-                  elif mode in ("push", "deduced"):
-                      mark("push_back")
-                      v = cppyy.gbl.std.vector["float"]()
-                      for item in value:
-                          v.push_back(item)
-                      value = v
-                  elif mode != "original":
-                      raise ValueError(mode)
-                  mark("lookup")
-                  if mode == "deduced":
-                      put = self._frame.putParameter
-                  else:
-                      put = self._frame.putParameter[par_type]
-                  mark("call")
-                  put(key, value)
-                  mark("returned")
-              finally:
-                  faulthandler.cancel_dump_traceback_later()
-          '''
-          path.write_text(src.replace(call, indent(dedent(body).strip(), " " * 12)))
-          compile(path.read_text(), str(path), "exec")
-
-          # Each comparison gets a fresh Python process and the same input data.
-          probe = Path("tests/ci_float_probe.py")
-          probe.write_text('''import faulthandler
-          import math
+          # Trace the existing Python unit suite independently from the writers.
+          Path("tests/ci_trace_unittest.py").write_text('''import faulthandler
           import os
           import sys
 
-          os.environ["PODIO_FLOAT_PROBE"] = sys.argv[1]
+          sys.path[0] = os.getcwd()
           faulthandler.dump_traceback_later(90, repeat=True)
-          from write_frame import create_frame
-
-          event = create_frame()
-          for key, kind, expected in [
-              ("more_real_floats", "float", [1.23, 4.56, 7.89]),
-              ("some_floats", "double", [1.23, 7.89, 3.14]),
-          ]:
-              info = event.get_param_info(key)
-              values = event.get_parameter(key)
-              if info != {kind: len(expected)} or len(values) != len(expected) or not all(
-                  math.isclose(a, b, rel_tol=1e-6) for a, b in zip(values, expected)
-              ):
-                  raise RuntimeError((key, info, values))
-              print("VERIFIED", key, info, values, flush=True)
+          import unittest
+          unittest.main(module=None)
           ''')
-          compile(probe.read_text(), str(probe), "exec")
-          with Path("tests/root_io/CMakeLists.txt").open("a") as cmake:
-              cmake.write('''
-          foreach(mode IN ITEMS original typed push deduced)
-            add_test(NAME ci_float_${mode}
-              COMMAND python3 -u ${PROJECT_SOURCE_DIR}/tests/ci_float_probe.py ${mode})
-            PODIO_SET_TEST_ENV(ci_float_${mode} PYTHON)
-          endforeach()
-          ''')
+          change("python/CMakeLists.txt",
+                 "pyunittest COMMAND python3 -m unittest discover -s",
+                 "pyunittest COMMAND python3 -u ${PROJECT_SOURCE_DIR}/tests/ci_trace_unittest.py discover -v -s")
+          for name in ("python/podio/frame.py", "python/podio/test_Frame.py", "tests/ci_trace_unittest.py"):
+              compile(Path(name).read_text(), name, "exec")
           PY
           git diff --check
-          git diff -- python/podio/frame.py tests/root_io/CMakeLists.txt
-          cat tests/ci_float_probe.py
+          git diff -- python/podio/frame.py python/podio/test_Frame.py python/CMakeLists.txt
 
-      - name: Test Key4hep on Ubuntu 26.04
+      - name: Run the complete Key4hep suite on Ubuntu 26.04
         if: matrix.target == 'key4hep-ubuntu2604'
         uses: ./.github/actions/podio-build
         with:
@@ -148,12 +101,9 @@ jobs:
           container: ubuntu2604
           ccache-key: podio-ubuntu2604-1088-with-1126
           setup: k4_local_repo
-          install: "false"
-          ctest-args: >-
-            --no-tests=error --output-on-failure --output-junit "$PWD/float-tests.xml"
-            -R '^(ci_float_.*|(write|read)_python_frame_(root|rntuple|sio|arrow)|pyunittest)$'
+          ctest-args: --no-tests=error --output-on-failure --output-junit "$PWD/full-results.xml"
 
-      - name: Test LCG dev4 on Ubuntu 24.04
+      - name: Run the complete LCG dev4 suite on Ubuntu 24.04
         if: matrix.target == 'lcg-dev4-ubuntu2404'
         uses: ./.github/actions/podio-build
         with:
@@ -161,40 +111,35 @@ jobs:
           ccache-key: podio-lcg-dev4-ubuntu2404-trace
           julia: true
           cmake-args: -DUSE_EXTERNAL_CATCH2=OFF
-          install: "false"
-          ctest-args: >-
-            --no-tests=error --output-on-failure --output-junit "$PWD/float-tests.xml"
-            -R '^(ci_float_.*|(write|read)_python_frame_(root|rntuple|sio|arrow)|pyunittest)$'
+          ctest-args: --no-tests=error --output-on-failure --output-junit "$PWD/full-results.xml"
 
-      - name: Report comparison timings, stored types and readback results
+      - name: Check the four round trips and show Python unit test diagnostics
         if: always()
         run: |
           python3 - <<'PY'
-          from pathlib import Path
           import xml.etree.ElementTree as ET
+          from pathlib import Path
 
-          report = Path("float-tests.xml")
-          if not report.is_file():
-              raise SystemExit("CTest report unavailable. Check the build step.")
-          cases = {c.get("name"): c for c in ET.parse(report).iter("testcase")}
-          expected = [f"ci_float_{m}" for m in ("original", "typed", "push", "deduced")]
-          expected += [f"{rw}_python_frame_{io}" for io in ("root", "rntuple", "arrow", "sio")
-                       for rw in ("write", "read")]
-          expected.append("pyunittest")
-          failed = []
-          for test in expected:
-              case = cases.get(test)
-              if case is None:
-                  failed.append(test + " (missing)")
-                  continue
-              print(test, case.get("status"), case.get("time"), "seconds")
-              if case.get("status") not in ("run", "passed") or any(
-                  case.find(tag) is not None for tag in ("skipped", "failure", "error")
-              ):
-                  failed.append(test)
-              for line in case.findtext("system-out", "").splitlines():
-                  if "FLOAT " in line or "VERIFIED " in line or "frame.py" in line or "Error:" in line:
-                      print("  ", line[:400])
-          if failed:
-              raise SystemExit("Review these results: " + ", ".join(failed))
+          path = Path("full-results.xml")
+          if not path.exists():
+              raise SystemExit("No CTest report. See the preceding build or setup log.")
+          cases = list(ET.parse(path).iter("testcase"))
+          needed = {f"{rw}_python_frame_{backend}" for rw in ("read", "write")
+                    for backend in ("root", "rntuple", "arrow", "sio")}
+          needed.add("pyunittest")
+          print("Total CTest cases:", len(cases))
+          bad = []
+          for c in cases:
+              name = c.get("name")
+              failed = c.get("status") not in ("run", "passed") or any(
+                  c.find(tag) is not None for tag in ("failure", "skipped", "error"))
+              if failed or name in needed or name.startswith("datamodel_def_store_roundtrip_"):
+                  print(name, c.get("status"), c.get("time"), "seconds")
+              if name == "pyunittest":
+                  print(c.findtext("system-out", "")[-12000:])
+              if failed and name in needed:
+                  bad.append(name)
+              needed.discard(name)
+          if needed or bad:
+              raise SystemExit(f"Missing {sorted(needed)}, failed or skipped {bad}")
           PY
