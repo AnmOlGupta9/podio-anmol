@@ -93,10 +93,12 @@ jobs:
             set -eo pipefail
             cmake --preset ci-build-no-root -DENABLE_SIO=ON -DENABLE_ARROW=OFF -DENABLE_PARQUET=OFF \
               -DENABLE_JULIA=OFF -DPODIO_ENABLE_SCHEMA_EVOLUTION_TESTS=OFF -DPODIO_USE_CLANG_FORMAT=OFF
-            cmake --build --preset ci-build-no-root --target unittest_podio --parallel 4
+            # SIOReader discovers SioBlocks at runtime, outside the unit test link dependencies.
+            cmake --build --preset ci-build-no-root --parallel 4 --target unittest_podio TestDataModelSioBlocks
+            ls -l build/tests/*SioBlocks*
 
             echo '::group::Before - a one-event file appears empty without its marker'
-            ctest --test-dir build -R '^UT_Baseline missing SIO marker exposes zero events$' --no-tests=error -V
+            ctest --test-dir build -R '^UT_Baseline missing SIO marker exposes zero events$' --no-tests=error --output-on-failure
             echo '::endgroup::'
             focused='^UT_SIOReader rejects a missing table of contents marker$'
             echo '::group::Before - require the regression test to fail for the expected reason'
@@ -113,7 +115,7 @@ jobs:
             cp candidate-tests.cpp tests/unittests/unittest.cpp
             cmake --build --preset ci-build-no-root --target unittest_podio --parallel 4
             echo '::group::After - check the exception and retry with the same reader'
-            ctest --test-dir build -R "$focused" --no-tests=error -V
+            ctest --test-dir build -R "$focused" --no-tests=error --output-on-failure
             echo '::endgroup::'
             cmake --build --preset ci-build-no-root --parallel 4
             ctest --preset ci-build-no-root --parallel 4 --no-tests=error --output-on-failure
