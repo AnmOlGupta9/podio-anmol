@@ -1,0 +1,125 @@
+name: Check SIO table of contents handling
+
+on:
+  push:
+    branches: [test-sio-toc-647]
+    paths: [.github/workflows/test-sio-toc-647.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: github.repository == 'AnmOlGupta9/podio-anmol'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: AIDASoft/podio
+          ref: 182d258409e67c4470b73f82b0bbbfea3aa48110
+          persist-credentials: false
+
+      - name: Prepare the regression test and the baseline control in the runner
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          def replace_once(text, old, new):
+              assert text.count(old) == 1, old
+              return text.replace(old, new)
+
+          test = '''TEST_CASE("SIOReader rejects a missing table of contents marker", "[basics][sio]") {
+            const std::string filename = "unittests_missing_toc.sio";
+            const auto writeFile = [&filename]() {
+              podio::SIOWriter writer(filename);
+              writer.writeFrame(podio::Frame{}, podio::Category::Event);
+            };
+
+            writeFile();
+            std::filesystem::resize_file(filename, std::filesystem::file_size(filename) - podio::sio_helpers::SIOTocInfoSize);
+
+            podio::SIOReader reader;
+            REQUIRE_THROWS_AS(reader.openFile(filename), std::runtime_error);
+
+            // A failed open must still allow the reader to open a valid file.
+            writeFile();
+            reader.openFile(filename);
+            REQUIRE(reader.getEntries(podio::Category::Event) == 1);
+          }'''
+          baseline = '''TEST_CASE("Baseline missing SIO marker exposes zero events", "[sio]") {
+            const std::string filename = "baseline_missing_toc.sio";
+            {
+              podio::SIOWriter writer(filename);
+              writer.writeFrame(podio::Frame{}, podio::Category::Event);
+            }
+            {
+              podio::SIOReader reader;
+              reader.openFile(filename);
+              REQUIRE(reader.getEntries(podio::Category::Event) == 1);
+            }
+            std::filesystem::resize_file(filename, std::filesystem::file_size(filename) - podio::sio_helpers::SIOTocInfoSize);
+            podio::SIOReader reader;
+            reader.openFile(filename);
+            REQUIRE(reader.getEntries(podio::Category::Event) == 0);
+          }'''
+
+          tests = Path("tests/unittests/unittest.cpp")
+          reader = Path("src/SIOReader.cc")
+          header = Path("include/podio/SIOReader.h")
+          before = reader.read_text()
+          hook = 'TEST_CASE("Readers can only open files once with SIO", "[basics][sio]")'
+          patched = replace_once(tests.read_text(), hook, test + "\n\n" + hook)
+          Path("candidate-tests.cpp").write_text(patched)
+          tests.write_text(replace_once(patched, hook, baseline + "\n\n" + hook))
+          Path("candidate-reader.cc").write_text(replace_once(before, "  readFileTOCRecord();", '''  if (!readFileTOCRecord()) {
+              m_stream.close();
+              throw std::runtime_error("SIOReader: cannot read the table of contents from " + filename);
+            }'''))
+          signature = "  void openFile(const std::string& filename);"
+          header.write_text(replace_once(header.read_text(), signature, "  /// @throws std::runtime_error if the file cannot be opened or its table of contents cannot be read\n" + signature))
+          PY
+          git diff --check
+          git diff --exit-code -- src/SIOReader.cc
+
+      - uses: cvmfs-contrib/github-action-cvmfs@d705955b32075b4b0178f3a0160b6fe527483cf8
+
+      - name: Reproduce the failure, apply the fix and run the SIO build without ROOT
+        uses: aidasoft/run-lcg-view@1a2976ca736594a0e7b64871643869b331ebf4e1
+        with:
+          release-platform: dev4/x86_64-el9-gcc16-opt
+          ccache-key: podio-sio-toc-647
+          run: |
+            set -eo pipefail
+            cmake --preset ci-build-no-root -DENABLE_SIO=ON -DENABLE_ARROW=OFF -DENABLE_PARQUET=OFF \
+              -DENABLE_JULIA=OFF -DPODIO_ENABLE_SCHEMA_EVOLUTION_TESTS=OFF -DPODIO_USE_CLANG_FORMAT=OFF
+            cmake --build --preset ci-build-no-root --target unittest_podio --parallel 4
+
+            echo '::group::Before - a one-event file appears empty without its marker'
+            ctest --test-dir build -R '^UT_Baseline missing SIO marker exposes zero events$' --no-tests=error -V
+            echo '::endgroup::'
+            focused='^UT_SIOReader rejects a missing table of contents marker$'
+            echo '::group::Before - require the regression test to fail for the expected reason'
+            if ctest --test-dir build -R "$focused" --no-tests=error --output-on-failure > before.log 2>&1; then
+              cat before.log
+              echo 'Unexpected pass with the original reader'
+              exit 1
+            fi
+            cat before.log
+            grep -qi 'no exception was thrown' before.log
+            echo '::endgroup::'
+
+            cp candidate-reader.cc src/SIOReader.cc
+            cp candidate-tests.cpp tests/unittests/unittest.cpp
+            cmake --build --preset ci-build-no-root --target unittest_podio --parallel 4
+            echo '::group::After - check the exception and retry with the same reader'
+            ctest --test-dir build -R "$focused" --no-tests=error -V
+            echo '::endgroup::'
+            cmake --build --preset ci-build-no-root --parallel 4
+            ctest --preset ci-build-no-root --parallel 4 --no-tests=error --output-on-failure
+
+      - name: Show the candidate diff
+        if: always()
+        run: |
+          git diff --check
+          git diff -- src/SIOReader.cc include/podio/SIOReader.h tests/unittests/unittest.cpp
